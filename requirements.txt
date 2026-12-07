@@ -1,0 +1,6 @@
+opencv-contrib-python>=4.8,<5.0
+numpy
+mss
+zxing-cpp
+pystray
+pillow
