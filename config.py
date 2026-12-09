@@ -4,12 +4,19 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 APP_NAME = "屏幕二维码实时监控"
 CONFIG_FILENAME = "config.json"
+
+MATCH_TYPE_CONTAINS = "contains"
+MATCH_TYPE_EXACT = "exact"
+VALID_MATCH_TYPES = (MATCH_TYPE_CONTAINS, MATCH_TYPE_EXACT)
+
+# Immutable thread-safe snapshot of (pattern, match_type) pairs
+MutedRuleSnapshot = tuple[tuple[str, str], ...]
 
 
 def get_app_dir() -> Path:
@@ -29,6 +36,80 @@ def ensure_working_dir() -> Path:
     return app_dir
 
 
+def normalize_muted_rules(raw_rules: Any) -> list[dict[str, str]]:
+    """Sanitize muted QR rules: drop invalid/empty items, validate match_type, dedupe patterns."""
+    if not isinstance(raw_rules, (list, tuple)):
+        return []
+
+    cleaned: list[dict[str, str]] = []
+    seen_patterns: set[str] = set()
+    for item in raw_rules:
+        if not isinstance(item, dict):
+            continue
+        raw_pattern = item.get("pattern")
+        if not isinstance(raw_pattern, str):
+            continue
+        pattern = raw_pattern.strip()
+        if not pattern or pattern in seen_patterns:
+            continue
+        raw_match = item.get("match_type")
+        match_type = (
+            raw_match if isinstance(raw_match, str) and raw_match in VALID_MATCH_TYPES else MATCH_TYPE_CONTAINS
+        )
+        seen_patterns.add(pattern)
+        cleaned.append({"pattern": pattern, "match_type": match_type})
+    return cleaned
+
+
+def build_muted_snapshot(rules: Any) -> MutedRuleSnapshot:
+    """Build an immutable tuple snapshot of normalized rules for lock-free/thread-safe reads."""
+    normalized = normalize_muted_rules(rules)
+    return tuple((r["pattern"], r["match_type"]) for r in normalized)
+
+
+def match_muted_rule(code: str, snapshot: MutedRuleSnapshot) -> tuple[str, str] | None:
+    """Return the matching ``(pattern, match_type)`` rule for ``code``, or ``None``.
+
+    Exact rules (case-sensitive after stripping leading/trailing whitespace) are
+    checked before contains rules (case-insensitive substring match) so callers
+    can distinguish direct exact matches from indirect contains matches.
+    """
+    if not snapshot or not isinstance(code, str):
+        return None
+    stripped = code.strip()
+    if not stripped:
+        return None
+
+    for pattern, match_type in snapshot:
+        if match_type == MATCH_TYPE_EXACT and stripped == pattern:
+            return (pattern, match_type)
+
+    lowered = stripped.lower()
+    for pattern, match_type in snapshot:
+        if match_type == MATCH_TYPE_CONTAINS and pattern.lower() in lowered:
+            return (pattern, match_type)
+
+    return None
+
+
+def classify_codes_by_mute(
+    codes: list[str],
+    snapshot: MutedRuleSnapshot,
+) -> tuple[list[tuple[str, bool]], list[str], list[str]]:
+    """Split detected codes into ``(classified, unmuted_codes, muted_codes)``."""
+    classified: list[tuple[str, bool]] = []
+    unmuted: list[str] = []
+    muted: list[str] = []
+    for code in codes:
+        is_muted = match_muted_rule(code, snapshot) is not None
+        classified.append((code, is_muted))
+        if is_muted:
+            muted.append(code)
+        else:
+            unmuted.append(code)
+    return classified, unmuted, muted
+
+
 @dataclass
 class AppConfig:
     """Persistent user settings."""
@@ -41,6 +122,7 @@ class AppConfig:
     monitor_mode: str = "primary"  # "primary" | "all"
     high_accuracy_mode: bool = True
     max_history: int = 200
+    muted_rules: list[dict[str, str]] = field(default_factory=list)
 
     def clamp(self) -> "AppConfig":
         """Clamp numeric fields and validate enum options."""
@@ -54,6 +136,7 @@ class AppConfig:
         self.auto_copy = bool(self.auto_copy)
         self.high_accuracy_mode = bool(self.high_accuracy_mode)
         self.max_history = max(20, min(1000, int(self.max_history)))
+        self.muted_rules = normalize_muted_rules(self.muted_rules)
         return self
 
 

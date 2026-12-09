@@ -4,11 +4,24 @@ from __future__ import annotations
 
 import logging
 import sys
+import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, ttk
 
-from config import APP_NAME, AppConfig, ensure_working_dir, load_config, save_config
+from config import (
+    APP_NAME,
+    MATCH_TYPE_CONTAINS,
+    MATCH_TYPE_EXACT,
+    AppConfig,
+    MutedRuleSnapshot,
+    build_muted_snapshot,
+    classify_codes_by_mute,
+    ensure_working_dir,
+    load_config,
+    match_muted_rule,
+    save_config,
+)
 from win_utils import (
     SingleInstanceGuard,
     copy_to_clipboard,
@@ -47,6 +60,323 @@ MONITOR_MODE_LABELS = {
 }
 LABEL_TO_MONITOR_MODE = {v: k for k, v in MONITOR_MODE_LABELS.items()}
 
+MATCH_TYPE_LABELS = {
+    MATCH_TYPE_CONTAINS: "包含匹配",
+    MATCH_TYPE_EXACT: "严格完全一致",
+}
+
+
+class MuteRulesDialog(tk.Toplevel):
+    """Modal dialog for managing per-rule muted QR codes / URLs."""
+
+    def __init__(
+        self,
+        parent: tk.Tk,
+        config: AppConfig,
+        on_rules_changed,
+        highlight_pattern: str | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._parent = parent
+        self._config = config
+        self._on_rules_changed = on_rules_changed
+        self._iid_to_index: dict[str, int] = {}
+
+        self.title("管理屏蔽链接")
+        self.geometry("640x480")
+        self.minsize(560, 420)
+        self.configure(bg="#F3F4F6")
+        self.transient(parent)
+        self.grab_set()
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        self.bind("<Escape>", lambda e: self._close())
+
+        self._build_ui()
+        self._reload_tree(select_pattern=highlight_pattern)
+        self._center_over_parent()
+
+        if highlight_pattern:
+            self._set_status(
+                "已定位到命中的屏蔽规则，可双击切换匹配方式或删除",
+                color="#2563EB",
+            )
+        else:
+            self.pattern_entry.focus_set()
+
+    def _center_over_parent(self) -> None:
+        try:
+            self.update_idletasks()
+            px = self._parent.winfo_rootx()
+            py = self._parent.winfo_rooty()
+            pw = self._parent.winfo_width()
+            ph = self._parent.winfo_height()
+            w = self.winfo_width()
+            h = self.winfo_height()
+            if pw > 100 and ph > 100:
+                x = max(0, px + (pw - w) // 2)
+                y = max(0, py + (ph - h) // 2)
+                self.geometry(f"+{x}+{y}")
+        except Exception:
+            pass
+
+    def _build_ui(self) -> None:
+        container = ttk.Frame(self, style="App.TFrame", padding=14)
+        container.pack(fill=tk.BOTH, expand=True)
+
+        # ---- 1. Add Rule Area ----
+        add_frame = ttk.LabelFrame(container, text=" 添加 / 更新屏蔽规则 ", padding=(12, 8, 12, 10))
+        add_frame.pack(fill=tk.X, pady=(0, 10))
+
+        input_row = ttk.Frame(add_frame, style="App.TFrame")
+        input_row.pack(fill=tk.X, pady=(0, 8))
+
+        ttk.Label(input_row, text="链接 / 关键字：").pack(side=tk.LEFT)
+        self.pattern_var = tk.StringVar(value="")
+        self.pattern_entry = ttk.Entry(input_row, textvariable=self.pattern_var)
+        self.pattern_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 8))
+        self.pattern_entry.bind("<Return>", lambda e: self._add_rule())
+
+        self.add_btn = ttk.Button(input_row, text="添加", command=self._add_rule, width=9)
+        self.add_btn.pack(side=tk.LEFT)
+
+        mode_row = ttk.Frame(add_frame, style="App.TFrame")
+        mode_row.pack(fill=tk.X)
+
+        ttk.Label(mode_row, text="匹配方式：").pack(side=tk.LEFT)
+        self.match_type_var = tk.StringVar(value=MATCH_TYPE_CONTAINS)
+        ttk.Radiobutton(
+            mode_row,
+            text="包含匹配（忽略大小写）",
+            value=MATCH_TYPE_CONTAINS,
+            variable=self.match_type_var,
+        ).pack(side=tk.LEFT, padx=(4, 16))
+        ttk.Radiobutton(
+            mode_row,
+            text="严格完全一致（区分大小写）",
+            value=MATCH_TYPE_EXACT,
+            variable=self.match_type_var,
+        ).pack(side=tk.LEFT)
+
+        # ---- 2. Rules Table Area ----
+        list_frame = ttk.LabelFrame(container, text=" 已配置的屏蔽规则 ", padding=(10, 8, 10, 8))
+        list_frame.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
+
+        tree_wrap = ttk.Frame(list_frame, style="App.TFrame")
+        tree_wrap.pack(fill=tk.BOTH, expand=True)
+
+        self.rules_tree = ttk.Treeview(
+            tree_wrap,
+            columns=("match_type", "pattern"),
+            show="headings",
+            selectmode="extended",
+        )
+        self.rules_tree.heading("match_type", text="匹配方式", anchor=tk.CENTER)
+        self.rules_tree.heading("pattern", text="链接 / 关键字（双击可切换匹配方式）", anchor=tk.W)
+        self.rules_tree.column("match_type", width=120, minwidth=105, stretch=False, anchor=tk.CENTER)
+        self.rules_tree.column("pattern", width=440, minwidth=220, stretch=True, anchor=tk.W)
+
+        yscroll = ttk.Scrollbar(tree_wrap, orient=tk.VERTICAL, command=self.rules_tree.yview)
+        self.rules_tree.configure(yscrollcommand=yscroll.set)
+        self.rules_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        yscroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self.rules_tree.bind("<<TreeviewSelect>>", lambda e: self._update_action_buttons())
+        self.rules_tree.bind("<Double-1>", lambda e: self._toggle_selected_match_type())
+        self.rules_tree.bind("<Delete>", lambda e: self._delete_selected())
+
+        # ---- 3. Action Buttons ----
+        btn_row = ttk.Frame(container, style="App.TFrame")
+        btn_row.pack(fill=tk.X, pady=(0, 8))
+
+        self.toggle_mode_btn = ttk.Button(
+            btn_row,
+            text="切换匹配方式",
+            command=self._toggle_selected_match_type,
+            state=tk.DISABLED,
+        )
+        self.toggle_mode_btn.pack(side=tk.LEFT, padx=(0, 8))
+
+        self.delete_btn = ttk.Button(
+            btn_row,
+            text="删除选中",
+            command=self._delete_selected,
+            state=tk.DISABLED,
+        )
+        self.delete_btn.pack(side=tk.LEFT, padx=(0, 8))
+
+        self.clear_all_btn = ttk.Button(
+            btn_row,
+            text="清空全部",
+            command=self._clear_all,
+            state=tk.DISABLED,
+        )
+        self.clear_all_btn.pack(side=tk.LEFT)
+
+        ttk.Button(btn_row, text="关闭", command=self._close, width=9).pack(side=tk.RIGHT)
+
+        # ---- 4. Inline Feedback & Brief Explanation ----
+        self.status_label = tk.Label(
+            container,
+            text="",
+            bg="#F3F4F6",
+            fg="#15803D",
+            font=("Microsoft YaHei UI", 8),
+            anchor=tk.W,
+        )
+        self.status_label.pack(fill=tk.X, pady=(0, 4))
+
+        hint = tk.Label(
+            container,
+            text=(
+                "说明：「包含匹配」忽略大小写，二维码内容包含关键字即静默记录不报警；"
+                "「严格完全一致」去除首尾空白后区分大小写完全相等才屏蔽。"
+                "规则仅保存在本地 config.json，重启后自动生效。"
+            ),
+            bg="#F3F4F6",
+            fg="#6B7280",
+            font=("Microsoft YaHei UI", 8),
+            justify=tk.LEFT,
+            wraplength=600,
+            anchor=tk.W,
+        )
+        hint.pack(fill=tk.X)
+
+    def _set_status(self, text: str, color: str = "#15803D") -> None:
+        self.status_label.config(text=text, fg=color)
+
+    def _reload_tree(self, select_pattern: str | None = None) -> None:
+        for iid in self.rules_tree.get_children():
+            self.rules_tree.delete(iid)
+        self._iid_to_index.clear()
+
+        target_iid: str | None = None
+        for idx, rule in enumerate(self._config.muted_rules):
+            mt_label = MATCH_TYPE_LABELS.get(rule["match_type"], MATCH_TYPE_LABELS[MATCH_TYPE_CONTAINS])
+            iid = self.rules_tree.insert("", tk.END, values=(mt_label, rule["pattern"]))
+            self._iid_to_index[iid] = idx
+            if select_pattern is not None and rule["pattern"] == select_pattern:
+                target_iid = iid
+
+        if target_iid is not None:
+            self.rules_tree.selection_set(target_iid)
+            self.rules_tree.focus(target_iid)
+            self.rules_tree.see(target_iid)
+
+        self._update_action_buttons()
+
+    def highlight_pattern(self, pattern: str) -> None:
+        """Select and scroll to ``pattern`` if the dialog is already open."""
+        self._reload_tree(select_pattern=pattern)
+        self._set_status(
+            "已定位到命中的屏蔽规则，可双击切换匹配方式或删除",
+            color="#2563EB",
+        )
+
+    def _update_action_buttons(self) -> None:
+        has_selection = bool(self.rules_tree.selection())
+        has_rules = bool(self._config.muted_rules)
+        self.toggle_mode_btn.config(state=tk.NORMAL if has_selection else tk.DISABLED)
+        self.delete_btn.config(state=tk.NORMAL if has_selection else tk.DISABLED)
+        self.clear_all_btn.config(state=tk.NORMAL if has_rules else tk.DISABLED)
+
+    def _add_rule(self) -> None:
+        pattern = self.pattern_var.get().strip()
+        if not pattern:
+            self._set_status("请输入需要屏蔽的链接或关键字", color="#D97706")
+            self.pattern_entry.focus_set()
+            return
+
+        match_type = self.match_type_var.get()
+        if match_type not in (MATCH_TYPE_CONTAINS, MATCH_TYPE_EXACT):
+            match_type = MATCH_TYPE_CONTAINS
+
+        updated_existing = False
+        for rule in self._config.muted_rules:
+            if rule["pattern"] == pattern:
+                rule["match_type"] = match_type
+                updated_existing = True
+                break
+
+        if not updated_existing:
+            self._config.muted_rules.append({"pattern": pattern, "match_type": match_type})
+
+        self._on_rules_changed()
+        self._reload_tree(select_pattern=pattern)
+        self.pattern_var.set("")
+        self.pattern_entry.focus_set()
+
+        mt_label = MATCH_TYPE_LABELS[match_type]
+        if updated_existing:
+            self._set_status(f"规则已存在，已更新匹配方式为「{mt_label}」并保存", color="#2563EB")
+        else:
+            self._set_status(f"已添加「{mt_label}」屏蔽规则并保存到本地", color="#15803D")
+
+    def _toggle_selected_match_type(self) -> None:
+        selection = self.rules_tree.selection()
+        if not selection:
+            return
+
+        indices = [self._iid_to_index[iid] for iid in selection if iid in self._iid_to_index]
+        if not indices:
+            return
+
+        first_pattern = self._config.muted_rules[indices[0]]["pattern"]
+        for idx in indices:
+            cur = self._config.muted_rules[idx]["match_type"]
+            self._config.muted_rules[idx]["match_type"] = (
+                MATCH_TYPE_EXACT if cur == MATCH_TYPE_CONTAINS else MATCH_TYPE_CONTAINS
+            )
+
+        self._on_rules_changed()
+        self._reload_tree(select_pattern=first_pattern)
+        if len(indices) == 1:
+            new_label = MATCH_TYPE_LABELS[self._config.muted_rules[indices[0]]["match_type"]]
+            self._set_status(f"已切换匹配方式为「{new_label}」并保存", color="#2563EB")
+        else:
+            self._set_status(f"已切换 {len(indices)} 条规则的匹配方式并保存", color="#2563EB")
+
+    def _delete_selected(self) -> None:
+        selection = self.rules_tree.selection()
+        if not selection:
+            return
+
+        indices = sorted(
+            {self._iid_to_index[iid] for iid in selection if iid in self._iid_to_index},
+            reverse=True,
+        )
+        if not indices:
+            return
+
+        for idx in indices:
+            del self._config.muted_rules[idx]
+
+        self._on_rules_changed()
+        self._reload_tree()
+        self._set_status(f"已删除 {len(indices)} 条屏蔽规则并保存", color="#6B7280")
+
+    def _clear_all(self) -> None:
+        if not self._config.muted_rules:
+            return
+        confirmed = messagebox.askyesno(
+            "确认清空",
+            f"确定要清空全部 {len(self._config.muted_rules)} 条屏蔽规则吗？",
+            parent=self,
+        )
+        if not confirmed:
+            return
+
+        self._config.muted_rules.clear()
+        self._on_rules_changed()
+        self._reload_tree()
+        self._set_status("已清空全部屏蔽规则并保存", color="#6B7280")
+
+    def _close(self) -> None:
+        try:
+            self.grab_release()
+        except Exception:
+            pass
+        self.destroy()
+
 
 class QRMonitorApp:
     """Clean Windows desktop GUI + system tray controller."""
@@ -59,7 +389,10 @@ class QRMonitorApp:
         self._feedback_after_id: str | None = None
 
         self.config: AppConfig = load_config()
-        self.history_items: dict[str, tuple[str, str]] = {}  # treeview iid -> (time, content)
+        self._muted_lock = threading.Lock()
+        self._muted_snapshot: MutedRuleSnapshot = build_muted_snapshot(self.config.muted_rules)
+        self._mute_dialog: MuteRulesDialog | None = None
+        self.history_items: dict[str, tuple[str, str]] = {}  # treeview iid -> (time, raw content)
 
         # Core services
         self.decoder = QRDecoderEngine()
@@ -143,6 +476,7 @@ class QRMonitorApp:
         style.configure("Card.TLabel", background="#FFFFFF", foreground="#1F2937")
         style.configure("Sub.TLabel", background="#FFFFFF", foreground="#6B7280")
         style.configure("TCheckbutton", background="#F3F4F6", foreground="#1F2937")
+        style.configure("TRadiobutton", background="#F3F4F6", foreground="#1F2937")
         style.configure("Treeview", rowheight=26, font=("Microsoft YaHei UI", 9))
         style.configure("Treeview.Heading", font=("Microsoft YaHei UI", 9, "bold"))
 
@@ -321,7 +655,14 @@ class QRMonitorApp:
         self.test_sound_btn = ttk.Button(
             row2, text="🔊 测试音效", command=self._test_sound, width=12
         )
-        self.test_sound_btn.pack(side=tk.LEFT)
+        self.test_sound_btn.pack(side=tk.LEFT, padx=(0, 10))
+
+        self.mute_rules_btn = ttk.Button(
+            row2,
+            text=self._mute_rules_button_text(),
+            command=self.open_mute_rules_dialog,
+        )
+        self.mute_rules_btn.pack(side=tk.LEFT)
 
         # Row 3: toggles
         row3 = ttk.Frame(settings_frame, style="App.TFrame")
@@ -352,14 +693,18 @@ class QRMonitorApp:
 
         self.tree = ttk.Treeview(
             tree_wrap,
-            columns=("time", "content"),
+            columns=("time", "status", "content"),
             show="headings",
             selectmode="browse",
         )
         self.tree.heading("time", text="识别时间", anchor=tk.CENTER)
+        self.tree.heading("status", text="状态", anchor=tk.CENTER)
         self.tree.heading("content", text="二维码内容（双击即可复制）", anchor=tk.W)
-        self.tree.column("time", width=96, minwidth=84, stretch=False, anchor=tk.CENTER)
-        self.tree.column("content", width=560, minwidth=240, stretch=True, anchor=tk.W)
+        self.tree.column("time", width=88, minwidth=78, stretch=False, anchor=tk.CENTER)
+        self.tree.column("status", width=68, minwidth=58, stretch=False, anchor=tk.CENTER)
+        self.tree.column("content", width=500, minwidth=240, stretch=True, anchor=tk.W)
+        self.tree.tag_configure("muted", foreground="#9CA3AF")
+        self.tree.tag_configure("normal", foreground="#1F2937")
 
         yscroll = ttk.Scrollbar(tree_wrap, orient=tk.VERTICAL, command=self.tree.yview)
         self.tree.configure(yscrollcommand=yscroll.set)
@@ -407,10 +752,17 @@ class QRMonitorApp:
         )
         self.feedback_label.pack(side=tk.RIGHT)
 
-        # Right-click popup menu for history rows
+        # Right-click popup menu for history rows (indices preserved explicitly)
+        self._menu_idx_open = 1
+        self._menu_idx_mute = 3
         self._row_menu = tk.Menu(self.root, tearoff=0)
         self._row_menu.add_command(label="复制内容", command=self.copy_selected)
         self._row_menu.add_command(label="在浏览器中打开", command=self.open_selected_url)
+        self._row_menu.add_separator()
+        self._row_menu.add_command(
+            label="屏蔽此链接（精确匹配）",
+            command=self._quick_mute_selected_exact,
+        )
         self._row_menu.add_separator()
         self._row_menu.add_command(label="删除此条记录", command=self._delete_selected_row)
 
@@ -575,22 +927,132 @@ class QRMonitorApp:
         self._set_feedback("已停止声音报警（同码在屏期间不重复报警）", color="#2563EB")
 
     # ------------------------------------------------------------------
+    # Muted rules management (thread-safe snapshot + persistence)
+    # ------------------------------------------------------------------
+    def _mute_rules_button_text(self) -> str:
+        return f"管理屏蔽链接 ({len(self.config.muted_rules)})"
+
+    def _get_muted_snapshot(self) -> MutedRuleSnapshot:
+        with self._muted_lock:
+            return self._muted_snapshot
+
+    def _refresh_muted_rules(self, *, save: bool = True) -> None:
+        self.config.clamp()
+        snapshot = build_muted_snapshot(self.config.muted_rules)
+        with self._muted_lock:
+            self._muted_snapshot = snapshot
+
+        if hasattr(self, "mute_rules_btn"):
+            self.mute_rules_btn.config(text=self._mute_rules_button_text())
+
+        if save:
+            try:
+                save_config(self.config)
+            except Exception as exc:
+                logger.warning("Failed to save muted rules to config: %s", exc)
+
+    def open_mute_rules_dialog(self, highlight_pattern: str | None = None) -> None:
+        if self._mute_dialog is not None:
+            try:
+                if self._mute_dialog.winfo_exists():
+                    self._mute_dialog.lift()
+                    self._mute_dialog.focus_force()
+                    if highlight_pattern:
+                        self._mute_dialog.highlight_pattern(highlight_pattern)
+                    return
+            except Exception:
+                self._mute_dialog = None
+
+        self._mute_dialog = MuteRulesDialog(
+            self.root,
+            self.config,
+            on_rules_changed=lambda: self._refresh_muted_rules(save=True),
+            highlight_pattern=highlight_pattern,
+        )
+
+    def _quick_mute_selected_exact(self) -> None:
+        content = self._get_selected_content()
+        if content is None:
+            return
+        pattern = content.strip()
+        if not pattern:
+            return
+
+        updated = False
+        for rule in self.config.muted_rules:
+            if rule["pattern"] == pattern:
+                rule["match_type"] = MATCH_TYPE_EXACT
+                updated = True
+                break
+        if not updated:
+            self.config.muted_rules.append(
+                {"pattern": pattern, "match_type": MATCH_TYPE_EXACT}
+            )
+
+        self._refresh_muted_rules(save=True)
+        self._set_feedback("已加入精确屏蔽列表，后续再出现将静默记录不报警", color="#2563EB")
+
+    def _quick_unmute_selected_exact(self) -> None:
+        content = self._get_selected_content()
+        if content is None:
+            return
+        pattern = content.strip()
+        if not pattern:
+            return
+
+        before = len(self.config.muted_rules)
+        self.config.muted_rules = [
+            rule
+            for rule in self.config.muted_rules
+            if not (rule["match_type"] == MATCH_TYPE_EXACT and rule["pattern"] == pattern)
+        ]
+        if len(self.config.muted_rules) < before:
+            self._refresh_muted_rules(save=True)
+            self._set_feedback("已将该链接移出屏蔽列表", color="#15803D")
+
+    # ------------------------------------------------------------------
     # Background worker callbacks (marshaled onto Tk main thread)
     # ------------------------------------------------------------------
     def _on_new_codes_bg(self, codes: list[str], timestamp_str: str) -> None:
-        # Trigger sound immediately on the worker thread for minimal latency
-        self.alarm.trigger()
-        self._schedule(self._handle_new_codes_ui, codes, timestamp_str)
+        snapshot = self._get_muted_snapshot()
+        classified, unmuted_codes, _muted_codes = classify_codes_by_mute(codes, snapshot)
 
-    def _handle_new_codes_ui(self, codes: list[str], timestamp_str: str) -> None:
+        # Trigger sound only if at least one non-muted QR code is present;
+        # never interrupt an existing ongoing alarm when a muted code appears.
+        if unmuted_codes:
+            self.alarm.trigger()
+
+        self._schedule(self._handle_new_codes_ui, classified, timestamp_str)
+
+    def _handle_new_codes_ui(
+        self,
+        classified: list[tuple[str, bool]],
+        timestamp_str: str,
+    ) -> None:
         copied = False
         latest_iid = None
+        latest_unmuted_iid = None
+        unmuted_codes: list[str] = []
+        muted_count = 0
 
-        for code in codes:
+        for code, is_muted in classified:
             display = code.replace("\r\n", " ").replace("\n", " ")
-            iid = self.tree.insert("", 0, values=(timestamp_str, display))
+            status_text = "已屏蔽" if is_muted else "正常"
+            row_tag = "muted" if is_muted else "normal"
+            iid = self.tree.insert(
+                "",
+                0,
+                values=(timestamp_str, status_text, display),
+                tags=(row_tag,),
+            )
+            # Store pure raw QR text so copy/preview/open are never polluted by status
             self.history_items[iid] = (timestamp_str, code)
             latest_iid = iid
+            if is_muted:
+                muted_count += 1
+            else:
+                unmuted_codes.append(code)
+                latest_unmuted_iid = iid
 
         # Trim oldest history entries beyond max_history
         children = self.tree.get_children()
@@ -599,20 +1061,37 @@ class QRMonitorApp:
                 self.tree.delete(old_iid)
                 self.history_items.pop(old_iid, None)
 
-        if latest_iid is not None:
-            self.tree.selection_set(latest_iid)
-            self.tree.see(latest_iid)
+        focus_iid = latest_unmuted_iid if latest_unmuted_iid is not None else latest_iid
+        if focus_iid is not None:
+            self.tree.selection_set(focus_iid)
+            self.tree.see(focus_iid)
             self._on_history_select()
 
-        # Requirement 3: Auto-copy latest detected code to Windows clipboard
-        if self.config.auto_copy and codes:
-            copied = copy_to_clipboard(codes[-1])
+        # Clipboard isolation: never auto-copy muted QR codes
+        if self.config.auto_copy and unmuted_codes:
+            copied = copy_to_clipboard(unmuted_codes[-1])
 
         self._sync_status_ui()
-        if copied:
-            self._set_feedback(f"[{timestamp_str}] 识别到新二维码，已自动复制到剪贴板！", color="#DC2626", reset_ms=6000)
-        else:
-            self._set_feedback(f"[{timestamp_str}] 识别到新二维码！", color="#DC2626", reset_ms=6000)
+        if unmuted_codes:
+            muted_suffix = f"（另有 {muted_count} 条已屏蔽）" if muted_count > 0 else ""
+            if copied:
+                self._set_feedback(
+                    f"[{timestamp_str}] 识别到新二维码{muted_suffix}，已自动复制到剪贴板！",
+                    color="#DC2626",
+                    reset_ms=6000,
+                )
+            else:
+                self._set_feedback(
+                    f"[{timestamp_str}] 识别到新二维码{muted_suffix}！",
+                    color="#DC2626",
+                    reset_ms=6000,
+                )
+        elif muted_count > 0:
+            self._set_feedback(
+                f"[{timestamp_str}] 识别到已屏蔽二维码，已静默记录（未报警）",
+                color="#475569",
+                reset_ms=5000,
+            )
 
     def _on_alarm_state_changed_bg(self, active: bool) -> None:
         self._schedule(self._sync_status_ui)
@@ -705,8 +1184,31 @@ class QRMonitorApp:
         self._on_history_select()
         content = self._get_selected_content() or ""
         self._row_menu.entryconfig(
-            1, state=tk.NORMAL if is_probably_url(content) else tk.DISABLED
+            self._menu_idx_open,
+            state=tk.NORMAL if is_probably_url(content) else tk.DISABLED,
         )
+
+        matched = match_muted_rule(content, self._get_muted_snapshot())
+        if matched is None:
+            self._row_menu.entryconfig(
+                self._menu_idx_mute,
+                label="屏蔽此链接（精确匹配）",
+                command=self._quick_mute_selected_exact,
+            )
+        elif matched[1] == MATCH_TYPE_EXACT:
+            self._row_menu.entryconfig(
+                self._menu_idx_mute,
+                label="移出屏蔽列表",
+                command=self._quick_unmute_selected_exact,
+            )
+        else:
+            matched_pattern = matched[0]
+            self._row_menu.entryconfig(
+                self._menu_idx_mute,
+                label="管理命中的屏蔽规则...",
+                command=lambda p=matched_pattern: self.open_mute_rules_dialog(highlight_pattern=p),
+            )
+
         try:
             self._row_menu.tk_popup(event.x_root, event.y_root)
         finally:
@@ -734,6 +1236,13 @@ class QRMonitorApp:
         if self._closing:
             return
         self._closing = True
+        if self._mute_dialog is not None:
+            try:
+                if self._mute_dialog.winfo_exists():
+                    self._mute_dialog.destroy()
+            except Exception:
+                pass
+            self._mute_dialog = None
         try:
             self._apply_settings()
         except Exception:
